@@ -1,0 +1,46 @@
+# --- Archivos de Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+
+# --- Entorno virtual ---
+.venv/
+venv/
+ENV/
+env/
+
+# --- Archivos de salida / transcripciones ---
+transcripcion.txt
+transcripcion.srt
+transcripcion_limpia.txt
+
+# --- Segmentos temporales de audio ---
+tmp_segments/
+*.wav
+*.mp3
+*.ogg
+*.flac
+
+# --- Modelos descargados (pesan mucho) ---
+models/
+
+# --- Archivos de logs ---
+*.log
+
+# --- Configuraciones locales ---
+*.ini
+*.cfg
+*.toml
+*.json
+.DS_Store
+Thumbs.db
+
+# --- IDEs ---
+.vscode/
+.idea/
+*.iml
+
+# --- PyInstaller build ---
+build/
+dist/
+*.spec
