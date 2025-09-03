@@ -18,36 +18,63 @@ Además, incluye una opción de **versión limpia** que corrige espacios, puntua
 
 ## 🚀 Características
 
-- ✅ Interfaz gráfica amigable con **Tkinter**.
-- ✅ Selección de modelo Whisper (`base`, `small`, `medium`, `large-v3`).
-- ✅ Soporte CPU y GPU (si tienes NVIDIA con CUDA).
-- ✅ Opción de **autodetección de idioma** o forzar a `es` (Español) o `en` (Inglés).
-- ✅ Segmentación automática de audios largos (ej. cada 10 min).
-- ✅ Barra de progreso y **botón de cancelar** durante la transcripción.
-- ✅ Exporta en:
-  - **TXT**: texto transcrito.
-  - **SRT**: subtítulos listos para video.
-  - **TXT limpio** (opcional): corrige puntuación y espacios, elimina repeticiones evidentes.
-- ✅ Descarga de modelos en carpeta local `./models`, evitando errores de permisos en Windows (WinError 1314).
+- ✅ Interfaz gráfica con **Tkinter** (sin congelarse: procesamiento en un hilo).
+- ✅ **Audio y Video**: selecciona cualquier archivo y se normaliza a WAV 16k mono (seguro).
+- ✅ Modelos Whisper disponibles: `base`, `small`, `medium`, `large-v3`.
+- ✅ Soporte **CPU** y **GPU (CUDA)** si tienes NVIDIA.
+- ✅ Idioma: **auto** o forzado a `es` / `en`.
+- ✅ Segmentación automática de audios largos (por defecto cada **10 min**).
+- ✅ Barra de progreso y **botón Cancelar** (mata ffmpeg y el proceso de transcripción).
+- ✅ Exporta:
+  - **TXT**: texto transcrito
+  - **SRT**: subtítulos
+  - **TXT limpio** (opcional)
+- ✅ **VAD (Voice Activity Detection)** automático cuando hay `onnxruntime`. Si no está, continúa sin VAD.
+- ✅ Descarga del modelo a carpeta de usuario (sin symlinks/hardlinks) para evitar **WinError 1314**:
+  - Windows: `%LOCALAPPDATA%/TranscriptorX/models`
+  - Linux/Mac: `~/.cache/TranscriptorX/models`
 - ✅ Compatible con **Windows / Linux / Mac**.
 
 ---
 
-## 📥 Instalación
+## 🎧 Formatos compatibles
+
+- **Video**: `.mp4`, `.mkv`, `.mov`, `.avi`, `.webm`, …
+- **Audio**: `.wav`, `.mp3`, `.m4a`, `.aac`, `.ogg`, `.flac`, `.wma`, `.opus`, …
+
+> Cualquier archivo seleccionado se **re-encoda a WAV 16k mono** temporalmente (`tmp_segments/<archivo>.whisper.wav`) para evitar errores al leer/escribir el mismo archivo.
+
+---
+
+## 📥 Instalación (modo desarrollo)
 
 ### 1. Requisitos previos
 - Python **3.9+**
 - [FFmpeg](https://ffmpeg.org/download.html) instalado o incluido con `imageio[ffmpeg]`
 - (Opcional) GPU NVIDIA con CUDA para aceleración.
+- **Git** (opcional)
 
 ### 2. Clonar el repositorio
 ```bash
-git clone https://github.com/tuusuario/transcriptor-whisper.git
-cd transcriptor-whisper
+git clone https://github.com/cartolin/TranscriptorX.git
+cd TranscriptorX
 ```
 
 ### 3. Publicar
-En caso se desee publicar nuevas versiones
+En caso se desee publicar para producción nuevas versiones
 ```bash
-pyinstaller --noconsole --onefile --name "TranscriptorX_v0.1" --icon=icono.ico --version-file=version_info.txt --clean index.py
+pyinstaller index.py ^
+  --onefile ^
+  --noconsole ^
+  --name "TranscriptorX_v0.2" ^
+  --icon=icono.ico ^
+  --version-file=version_info.txt ^
+  --clean ^
+  --collect-binaries imageio_ffmpeg ^
+  --collect-all faster_whisper ^
+  --collect-all ctranslate2 ^
+  --collect-all sentencepiece ^
+  --collect-all tokenizers ^
+  --collect-all certifi ^
+  --collect-all onnxruntime
 ```

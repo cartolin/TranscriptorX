@@ -2,13 +2,11 @@
 # - Hilo de procesamiento + cola de mensajes (log/progreso)
 # - Botón Cancelar (termina FFmpeg y detiene transcripción)
 # - Selector de idioma: Auto / Español / Inglés
-# - Caché de modelos local ./models y desactivación de symlinks (fix WinError 1314)
+# - Caché de modelos en carpeta de usuario (sin symlinks/hardlinks)
 # - Post-edición mínima sin cambiar términos (limpieza de espacios/puntuación)
-# Requisitos: pip install faster-whisper imageio[ffmpeg]
+# Requisitos: pip install faster-whisper imageio[ffmpeg] huggingface_hub onnxruntime
 
 import os
-import sys
-import time
 import re
 import queue
 import shutil
@@ -20,14 +18,28 @@ from dataclasses import dataclass
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-# ==== FIX permisos/caché antes de cargar faster_whisper ====
-MODELS_DIR = Path.cwd() / "models"
+# ======== Carpeta de modelos segura (evita WinError 1314) ========
+APP_NAME = "TranscriptorX"
+if os.name == "nt":
+    _appdata = os.getenv("LOCALAPPDATA") or os.getenv("APPDATA") or str(Path.home() / ".cache")
+    MODELS_DIR = Path(_appdata) / APP_NAME / "models"
+else:
+    MODELS_DIR = Path(os.getenv("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / APP_NAME / "models"
 MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
+# HuggingFace: sin symlinks/hardlinks
 os.environ.setdefault("HF_HOME", str(MODELS_DIR))
 os.environ.setdefault("HUGGINGFACE_HUB_CACHE", str(MODELS_DIR))
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS", "1")
 os.environ.setdefault("HF_HUB_DISABLE_HARDLINKS", "1")
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+
+# VAD opcional: si onnxruntime existe, lo usamos; si no, seguimos sin VAD
+try:
+    import onnxruntime as _ort  # noqa: F401
+    HAVE_ONNXRUNTIME = True
+except Exception:
+    HAVE_ONNXRUNTIME = False
 
 from faster_whisper import WhisperModel
 
@@ -45,6 +57,10 @@ TMP_DIR = Path("tmp_segments")
 OUT_TXT = Path("transcripcion.txt")
 OUT_SRT = Path("transcripcion.srt")
 OUT_CLEAN = Path("transcripcion_limpia.txt")
+
+# Aceptados por el selector (solo informativo)
+AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".aac", ".ogg", ".flac", ".wma", ".opus"}
+VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm"}
 
 # ------------- Utilidades de FFmpeg / tiempo -------------
 def ffmpeg_exe():
@@ -98,33 +114,66 @@ class Msg:
 
 # ----------------- Limpieza mínima (sin cambiar términos) -----------------
 def clean_text_minimal(raw_text: str, dedup_words: bool = False) -> str:
-    """
-    Limpieza muy conservadora: NO cambia términos.
-    - Elimina tags en corchetes tipo [Música], [AUDIO_EN_BLANCO] si existen.
-    - Normaliza espacios/puntuación: quita espacios antes de ,.;:!? y añade uno después si falta.
-    - Colapsa espacios múltiples.
-    - (Opcional) Quita repeticiones evidentes de 3+ veces: 'hola hola hola' -> 'hola'.
-    """
     text = raw_text
-
-    # Quitar tags en corchetes (comunes en algunos motores)
     text = re.sub(r"\[(?:música|musica|aplausos|risa|audio_en_blanco|inaudible|silencio)[^\]]*\]", "", text, flags=re.IGNORECASE)
-
-    # Espacios antes de puntuación → fuera
     text = re.sub(r"\s+([,.;:!?])", r"\1", text)
-    # Falta espacio después de puntuación (si no es fin de línea) → añadir
     text = re.sub(r"([,.;:!?])(?!\s|\n)", r"\1 ", text)
-
-    # Colapsar espacios múltiples
     text = re.sub(r"[ \t]+", " ", text)
-    # Limpiar espacios al inicio/fin de línea
     text = re.sub(r"[ \t]+\n", "\n", text).strip()
-
     if dedup_words:
-        # Solo 3+ veces para evitar tocar repeticiones naturales de 2 (p. ej., "sí, sí")
         text = re.sub(r"\b(\w+)(?:\s+\1){2,}\b", r"\1", text, flags=re.IGNORECASE)
-
     return text
+
+# ----------------- Descarga robusta del modelo (sin symlinks) -----------------
+def _download_model(model_name: str, log_fn):
+    try:
+        from huggingface_hub import snapshot_download
+        import inspect
+    except Exception as e:
+        raise RuntimeError("Falta 'huggingface_hub'. Instala con: pip install huggingface_hub") from e
+
+    repo_id = f"Systran/faster-whisper-{model_name}"
+    log_fn(f"📦 Preparando modelo: {model_name}")
+    log_fn(f"🔎 Modelo '{model_name}' no encontrado en {MODELS_DIR}.")
+    log_fn(f"⬇️ Descargando modelo '{model_name}' a {MODELS_DIR}. Esto puede tardar (primera vez).")
+
+    sig = inspect.signature(snapshot_download)
+    kwargs = {"repo_id": repo_id}
+
+    if "local_dir" in sig.parameters:
+        kwargs["local_dir"] = str(MODELS_DIR)
+        if "local_dir_use_symlinks" in sig.parameters:
+            kwargs["local_dir_use_symlinks"] = False
+        if "use_symlinks" in sig.parameters:
+            kwargs["use_symlinks"] = False
+    else:
+        kwargs["cache_dir"] = str(MODELS_DIR)
+        if "use_symlinks" in sig.parameters:
+            kwargs["use_symlinks"] = False
+
+    def _safe_snapshot_download(**kw):
+        try:
+            return snapshot_download(**kw)
+        except TypeError:
+            kw.pop("local_dir_use_symlinks", None)
+            kw.pop("use_symlinks", None)
+            return snapshot_download(**kw)
+
+    try:
+        _safe_snapshot_download(**kwargs)
+    except OSError as e:
+        if getattr(e, "winerror", None) == 1314:
+            log_fn("⚠️ Sin privilegios de enlace en Windows. Reintentando con copia completa…")
+            kwargs.pop("local_dir_use_symlinks", None)
+            kwargs.pop("use_symlinks", None)
+            _safe_snapshot_download(**kwargs)
+        else:
+            raise
+    log_fn("✅ Modelo descargado.")
+
+def _model_present(model_name: str) -> bool:
+    name = f"models--Systran--faster-whisper-{model_name}"
+    return any(p.name == name for p in MODELS_DIR.rglob(name))
 
 # ----------------- Worker de pipeline -----------------
 class PipelineWorker(threading.Thread):
@@ -174,17 +223,32 @@ class PipelineWorker(threading.Thread):
         ret = self._running_proc.wait()
         self._running_proc = None
         if ret != 0:
-            raise RuntimeError("FFmpeg falló.\n(ver registro arriba)")
+            raise RuntimeError("FFmpeg falló.\n(revisa que el archivo no esté bloqueado y que haya espacio en disco)")
 
-    def extract_audio(self, out_wav: Path):
+    def extract_audio(self) -> Path:
+        """Normaliza SIEMPRE a WAV 16k mono s16 en tmp_segments/<stem>.whisper.wav.
+        Funciona para video y para audio. Evita leer/escribir el mismo archivo.
+        """
         exe = ffmpeg_exe()
         if not exe:
             raise RuntimeError("No se encontró ffmpeg. Instala ffmpeg o 'pip install imageio[ffmpeg]'.")
-        dur = get_duration_seconds(self.video_path)  # puede ser None
-        cmd = [exe, "-y", "-i", str(self.video_path), "-vn", "-ac", "1", "-ar", "16000",
-               "-sample_fmt", "s16", str(out_wav)]
-        self._run_ffmpeg_with_progress(cmd, total_secs=dur, base=0, span=20)  # 0→20%
-        self.log(f"✅ Audio exportado: {out_wav}")
+
+        TMP_DIR.mkdir(parents=True, exist_ok=True)
+        in_path = self.video_path
+        safe_wav = TMP_DIR / f"{in_path.stem}.whisper.wav"
+
+        cmd = [
+            exe, "-y",
+            "-i", str(in_path),
+            "-vn",                    # por si un contenedor de audio trae video vacío
+            "-ac", "1",
+            "-ar", "16000",
+            "-sample_fmt", "s16",
+            str(safe_wav)
+        ]
+        self._run_ffmpeg_with_progress(cmd, total_secs=get_duration_seconds(in_path), base=0, span=20)
+        self.log(f"✅ Audio listo para transcribir: {safe_wav}")
+        return safe_wav
 
     def segment_audio(self, input_wav: Path):
         exe = ffmpeg_exe()
@@ -202,7 +266,9 @@ class PipelineWorker(threading.Thread):
         return parts
 
     def _build_model(self):
-        """Crea el modelo en ./models y gestiona WinError 1314 (symlinks)."""
+        if not _model_present(self.model_name):
+            _download_model(self.model_name, self.log)
+
         try:
             return WhisperModel(
                 self.model_name,
@@ -213,7 +279,7 @@ class PipelineWorker(threading.Thread):
             )
         except OSError as e:
             if getattr(e, "winerror", None) == 1314:
-                self.log("⚠️ Permiso de enlace no disponible. Reintentando sin symlinks/hardlinks…")
+                self.log("⚠️ Sin privilegios de enlace. Reintentando sin symlinks/hardlinks…")
                 os.environ["HF_HUB_DISABLE_SYMLINKS"] = "1"
                 os.environ["HF_HUB_DISABLE_HARDLINKS"] = "1"
                 return WhisperModel(
@@ -229,8 +295,12 @@ class PipelineWorker(threading.Thread):
         self.log(f"🧠 Cargando modelo: {self.model_name} | device={self.device} | compute={self.compute} | cpu_threads={self.cpu_threads}")
         model = self._build_model()
 
-        # idioma: None => autodetección
         lang = None if (self.language in ("", None, "auto")) else self.language
+
+        # VAD solo si onnxruntime está disponible
+        use_vad = HAVE_ONNXRUNTIME
+        if not HAVE_ONNXRUNTIME:
+            self.log("ℹ️ onnxruntime no está disponible; se desactiva VAD (vad_filter=False).")
 
         with open(OUT_TXT, "w", encoding="utf-8") as f_txt, open(OUT_SRT, "w", encoding="utf-8") as f_srt:
             idx = 1
@@ -241,10 +311,10 @@ class PipelineWorker(threading.Thread):
                 self.log(f"🔎 Segmento {i}/{n} → {wav.name}")
                 segments, info = model.transcribe(
                     str(wav),
-                    language=lang,              # None => autodetección
-                    task="transcribe",          # NO traducir
+                    language=lang,
+                    task="transcribe",
                     beam_size=5,
-                    vad_filter=True,
+                    vad_filter=use_vad,
                     chunk_length=30,
                     condition_on_previous_text=False,
                     temperature=[0.0, 0.2, 0.4, 0.6],
@@ -265,15 +335,14 @@ class PipelineWorker(threading.Thread):
 
         self.log(f"✅ Transcripción generada:\n - {OUT_TXT}\n - {OUT_SRT}")
 
-        # Versión limpia opcional (sin cambiar términos)
-        if self.make_clean:
-            try:
-                raw = OUT_TXT.read_text(encoding="utf-8", errors="ignore")
-                clean = clean_text_minimal(raw, dedup_words=self.dedup_reps)
-                OUT_CLEAN.write_text(clean, encoding="utf-8")
-                self.log(f"🧹 Versión limpia creada: {OUT_CLEAN}")
-            except Exception as e:
-                self.log(f"⚠️ No se pudo generar versión limpia: {e}")
+        # Versión limpia
+        try:
+            raw = OUT_TXT.read_text(encoding="utf-8", errors="ignore")
+            clean = clean_text_minimal(raw, dedup_words=self.dedup_reps)
+            OUT_CLEAN.write_text(clean, encoding="utf-8")
+            self.log(f"🧹 Versión limpia creada: {OUT_CLEAN}")
+        except Exception as e:
+            self.log(f"⚠️ No se pudo generar versión limpia: {e}")
 
     @staticmethod
     def _srt_ts(t):
@@ -283,26 +352,21 @@ class PipelineWorker(threading.Thread):
     def run(self):
         try:
             self._check_cancel()
-            wav_path = self.video_path.with_suffix(".wav")
-            # Extracción y segmentación dan un progreso del 0-30%
-            self.extract_audio(wav_path)
+            # 0–20%: extracción/normalización (sirve para VIDEO y AUDIO)
+            wav_path = self.extract_audio()
             self._check_cancel()
+            # 20–30%: segmentación
             parts = self.segment_audio(wav_path)
-
-            # Transcripción 30-100%
             self._check_cancel()
+            # 30–100%: transcripción
             self.transcribe(parts)
 
             if not self.keep_tmp:
                 shutil.rmtree(TMP_DIR, ignore_errors=True)
-                # Si quieres, borra también el WAV:
-                # try: wav_path.unlink()
-                # except: pass
 
             self.set_progress(100)
             self.q.put(Msg("done", "Finalizado."))
         except Exception as e:
-            # Mata ffmpeg si estaba corriendo
             try:
                 if self._running_proc and self._running_proc.poll() is None:
                     self._running_proc.terminate()
@@ -312,10 +376,12 @@ class PipelineWorker(threading.Thread):
 
 # ----------------- Interfaz Tkinter -----------------
 HELP_TEXT = """
+TranscriptorX
+
 Parámetros y recomendaciones
 
 • Modelo (base/small/medium/large-v3):
-  - base: rápido; small: mejor precisión sin volverse muy lento (recomendado CPU).
+  - base: rápido; small: mejor precisión sin volverse muy lento (CPU).
   - medium/large-v3: máxima calidad; mejor con GPU.
 
 • Dispositivo:
@@ -323,32 +389,24 @@ Parámetros y recomendaciones
   - cuda: usa GPU NVIDIA (si hay drivers).
 
 • Compute:
-  - int8: óptimo en CPU (memoria baja, buen rendimiento).
-  - float16: óptimo en GPU; si falla, prueba float32.
+  - int8: óptimo en CPU (memoria baja).
+  - float16: óptimo en GPU; si falla, usa float32.
 
 • Idioma:
   - auto (recomendado si hay mezcla o desconocido).
-  - es / en para forzar idioma y ganar algo de precisión.
+  - es / en para forzar idioma.
 
 • Segmento (s):
-  - 600s (10 min) es un equilibrio bueno.
+  - 600s (10 min) es buen equilibrio.
 
-• CPU threads:
-  - Hilos internos (no procesos). En un i7-12700, 8–12 rinde bien.
-
-• Modelos locales y permisos:
-  - La app usa ./models para descargar los modelos y desactiva symlinks/hardlinks
-    para evitar WinError 1314 en Windows.
-
-• Versión limpia:
-  - "Versión limpia (espacios/puntuación)" NO cambia términos. Ideal para pasar a una IA.
-  - "Quitar repeticiones evidentes" (opcional) sólo reduce repeticiones de 3+ veces.
+• Modelos:
+  - Se descargan en una carpeta de usuario la primera vez que uses un modelo.
 """
 
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Transcripción de video → texto (Whisper)")
+        self.title("TranscriptorX | Video o audio a Texto")
         self.geometry("940x680")
         self.minsize(900, 620)
 
@@ -360,8 +418,8 @@ class App(tk.Tk):
         self.seg_var = tk.IntVar(value=DEFAULT_SEG_SECONDS)
         self.cpu_threads_var = tk.IntVar(value=DEFAULT_CPU_THREADS)
         self.keep_tmp_var = tk.BooleanVar(value=False)
-        self.make_clean_var = tk.BooleanVar(value=True)   # ON por defecto
-        self.dedup_reps_var = tk.BooleanVar(value=False)  # OFF por defecto
+        self.make_clean_var = tk.BooleanVar(value=True)
+        self.dedup_reps_var = tk.BooleanVar(value=False)
 
         self.queue = queue.Queue()
         self.cancel_event = threading.Event()
@@ -374,14 +432,12 @@ class App(tk.Tk):
         frm = ttk.Frame(self, padding=12)
         frm.pack(fill="both", expand=True)
 
-        # fila video
         row = ttk.Frame(frm); row.pack(fill="x", pady=4)
-        ttk.Label(row, text="Video:").pack(side="left")
+        ttk.Label(row, text="Archivo (video/audio):").pack(side="left")
         ttk.Entry(row, textvariable=self.video_var).pack(side="left", fill="x", expand=True, padx=6)
         ttk.Button(row, text="Examinar…", command=self.choose_video).pack(side="left", padx=4)
         ttk.Button(row, text="Ayuda", command=self.show_help).pack(side="left")
 
-        # opciones
         grid = ttk.Frame(frm); grid.pack(fill="x", pady=8)
 
         ttk.Label(grid, text="Modelo:").grid(row=0, column=0, sticky="w")
@@ -418,7 +474,6 @@ class App(tk.Tk):
         ttk.Checkbutton(grid, text="Quitar repeticiones evidentes (3+ veces)",
                         variable=self.dedup_reps_var).grid(row=2, column=3, columnspan=4, sticky="w", pady=(6,0))
 
-        # Botones
         btns = ttk.Frame(frm); btns.pack(fill="x", pady=6)
         self.start_btn = ttk.Button(btns, text="Transcribir", command=self.on_start)
         self.start_btn.pack(side="left")
@@ -426,16 +481,14 @@ class App(tk.Tk):
         self.cancel_btn.pack(side="left", padx=6)
         ttk.Button(btns, text="Salir", command=self.destroy).pack(side="right")
 
-        # Progreso
         self.pbar = ttk.Progressbar(frm, mode="determinate")
         self.pbar.pack(fill="x", pady=6)
 
-        # Log
         ttk.Label(frm, text="Registro:").pack(anchor="w")
         self.log_txt = tk.Text(frm, height=18)
         self.log_txt.pack(fill="both", expand=True)
 
-        self._log("Listo. Selecciona un video y pulsa Transcribir.")
+        self._log("Listo. Selecciona un archivo (video o audio) y pulsa Transcribir.")
 
     def _log(self, msg):
         self.log_txt.insert("end", msg + "\n")
@@ -444,8 +497,12 @@ class App(tk.Tk):
 
     def choose_video(self):
         path = filedialog.askopenfilename(
-            title="Seleccionar video",
-            filetypes=[("Videos", "*.mp4 *.mkv *.mov *.avi *.webm"), ("Todos", "*.*")]
+            title="Seleccionar archivo",
+            filetypes=[
+                ("Videos", "*.mp4 *.mkv *.mov *.avi *.webm"),
+                ("Audios", "*.wav *.mp3 *.m4a *.ogg *.flac *.wma *.opus"),
+                ("Todos", "*.*"),
+            ]
         )
         if path: self.video_var.set(path)
 
@@ -461,7 +518,7 @@ class App(tk.Tk):
     def on_start(self):
         video = Path(self.video_var.get().strip())
         if not video.exists():
-            messagebox.showerror("Error", "Selecciona un archivo de video válido.")
+            messagebox.showerror("Error", "Selecciona un archivo válido (video/audio).")
             return
 
         self.pbar["value"] = 0
@@ -506,9 +563,7 @@ class App(tk.Tk):
                     self.start_btn.configure(state="normal")
                     self.cancel_btn.configure(state="disabled")
                     self.pbar["value"] = 100
-                    files = [f"- {OUT_TXT}", f"- {OUT_SRT}"]
-                    if self.make_clean_var.get():
-                        files.append(f"- {OUT_CLEAN}")
+                    files = [f"- {OUT_TXT}", f"- {OUT_SRT}", f"- {OUT_CLEAN}"]
                     messagebox.showinfo("Hecho", "Transcripción terminada.\nArchivos:\n" + "\n".join(files))
                 elif msg.kind == "error":
                     self._log("ERROR: " + msg.text)
